@@ -7,7 +7,7 @@
 | 接口 | 契约 |
 |---|---|
 | GET `/v1/health` | 返回 `status/version/models`，用于确认目标指纹存在 |
-| POST `/v1/challenges` | `{version,model,rounds:3}`；返回三轮，每轮三个独立挑战及 `expected_count` |
+| POST `/v1/challenges` | `{version,model,rounds:3}`；返回三轮，每轮三个独立挑战及 `expected_count`。指纹库没有精确条目的 `gpt-6.1-sol` 也允许生成普通挑战，由调用方按归因模型名排除 `*-luna` 判定。 |
 | POST `/v1/attribute` | `{version,outputs:[{text,completion:"complete",expected_count},…]}`；必须恰好三个有效完整样本，返回 `prediction/results/used_outputs` |
 | POST `/v1/validate` | `{version,output:{text,completion,expected_count}}`；校验单份回答，返回 `{version,valid:boolean,reason?:string}` |
 

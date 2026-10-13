@@ -12,6 +12,7 @@ from werkzeug.exceptions import HTTPException
 from fingerprint import analyze_global_outputs, analyze_outputs, generate_challenges, load_bank
 
 ALGORITHM_VERSION = "global-fingerprint-v1"
+NON_LUNA_TARGET = "gpt-6.1-sol"
 
 
 def create_app(bank_path: Path | None = None, token: str | None = None) -> Flask:
@@ -58,7 +59,7 @@ def create_app(bank_path: Path | None = None, token: str | None = None) -> Flask
             if type(rounds) is not int or not 1 <= rounds <= 9:
                 raise ValueError("轮数必须为 1–9")
             target = body.get("model", "gpt-6-astra")
-            if target not in models:
+            if target not in models and target != NON_LUNA_TARGET:
                 raise ValueError("指纹库不包含目标模型")
             return jsonify(version=version, rounds=[generate_challenges(3) for _ in range(rounds)])
         except (ValueError, TypeError) as error:

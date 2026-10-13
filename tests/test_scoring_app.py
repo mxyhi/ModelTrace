@@ -36,6 +36,9 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(self.post("/v1/challenges", version="old").status_code, 409)
         self.assertEqual(self.post("/v1/challenges", model="unknown").status_code, 400)
 
+    def test_non_luna_target_without_exact_bank_entry_allowed(self):
+        self.assertEqual(self.post("/v1/challenges", model="gpt-6.1-sol").status_code, 200)
+
     def test_only_three_complete_valid_samples(self):
         output = {"text": " ".join(str(i % 355 + 1) for i in range(320)), "expected_count": 320, "completion": "complete"}
         response = self.post("/v1/attribute", outputs=[output] * 3)
