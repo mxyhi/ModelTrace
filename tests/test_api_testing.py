@@ -7,7 +7,7 @@ import unittest
 import urllib.error
 from concurrent.futures import CancelledError
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from unittest.mock import patch
 
 # 导入 app 前指向临时库，避免改写本机正在运行的测试记录。
@@ -130,6 +130,35 @@ class StreamingTests(unittest.TestCase):
     def test_zero_usable_answers_keep_upstream_error(self):
         with patch("enrollment.iter_completion", side_effect=RuntimeError("HTTP 401: invalid key")), self.assertRaisesRegex(ValueError, "HTTP 401"):
             enrollment.test_automatic(**CONFIG, bank={})
+
+    def test_concurrent_challenges_overlap_and_stop_at_target(self):
+        # 三路请求必须同时在途才能通过 barrier；有效回答凑满 3 份后不再发起剩余挑战。
+        barrier = Barrier(3, timeout=5)
+
+        def answer(*args, **kwargs):
+            barrier.wait()
+            yield ", ".join(str(number % 355 + 1) for number in range(400))
+
+        with patch("enrollment.iter_completion", side_effect=answer) as upstream, \
+                patch("enrollment.analyze_global_outputs", return_value={"used_outputs": 3}):
+            events = list(enrollment.iter_test_events(**CONFIG, bank={}, concurrency=3))
+        self.assertEqual(upstream.call_count, 3)
+        self.assertEqual([event["type"] for event in events[:3]], ["challenge"] * 3)
+        self.assertEqual(sum(event["type"] == "challenge_result" for event in events), 3)
+        self.assertEqual(events[-1]["result"]["api_test"]["attempted"], 3)
+        self.assertEqual(events[-1]["result"]["api_test"]["concurrency"], 3)
+
+    def test_sequential_events_keep_challenge_order(self):
+        def short_answer(*args, **kwargs):
+            yield "1, 2"
+
+        with patch("enrollment.iter_completion", side_effect=short_answer), \
+                self.assertRaisesRegex(ValueError, "有效数字不足"):
+            events = []
+            for event in enrollment.iter_test_events(**CONFIG, bank={}):
+                events.append((event["type"], event.get("attempt")))
+        expected = [item for attempt in range(1, 7) for item in (("challenge", attempt), ("delta", attempt), ("challenge_result", attempt))]
+        self.assertEqual(events, expected)
 
     def test_browser_disconnect_closes_upstream_response(self):
         transport = response(sse(chunk("1, 2"), chunk("3", "stop"), "[DONE]"))

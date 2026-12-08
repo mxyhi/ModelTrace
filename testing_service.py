@@ -78,7 +78,9 @@ def recorded_test(
     try:
         yield {"type": "start", "run_id": run_id, "config_name": configuration.get("name") or configuration["api_model"]}
         arguments = {key: configuration[key] for key in ("base_url", "api_key", "api_model", "temperature", "stream")}
-        with closing(iter_test_events(**arguments, api_format="auto", bank=bank, cancel=cancel)) as events:
+        # 后台任务默认逐个挑战（流式进度只显示一路回答）；同步 API 测试可在 configuration 里指定并发数。
+        concurrency = configuration.get("concurrency", 1)
+        with closing(iter_test_events(**arguments, api_format="auto", bank=bank, cancel=cancel, concurrency=concurrency)) as events:
             for raw_event in events:
                 event = redact(raw_event, configuration["api_key"])
                 if event["type"] == "result":

@@ -21,8 +21,9 @@ def create_app(bank_path: Path | None = None, token: str | None = None) -> Flask
         raise ValueError("MODELTRACE_INTERNAL_TOKEN 至少需要 32 个字符")
     path = bank_path or Path(__file__).with_name("data") / "unified_bank.json"
     bank = load_bank(path)
-    # 同时固定算法源码和数据内容，滚动升级时旧批次明确失败，禁止混样。
-    digest = hashlib.sha256(path.read_bytes() + Path(__file__).with_name("fingerprint.py").read_bytes() + Path(__file__).read_bytes()).hexdigest()
+    # 同时固定算法源码（含 fingerprint 依赖的 v6_portable）和数据内容，滚动升级时旧批次明确失败，禁止混样。
+    sources = [path, *(Path(__file__).with_name(name) for name in ("fingerprint.py", "v6_portable.py")), Path(__file__)]
+    digest = hashlib.sha256(b"".join(source.read_bytes() for source in sources)).hexdigest()
     version = f"{ALGORITHM_VERSION}:{digest}"
     models = [model["id"] for model in bank["models"]]
     app = Flask(__name__, static_folder=None)

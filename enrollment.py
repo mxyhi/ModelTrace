@@ -10,6 +10,7 @@ import secrets
 import time
 import urllib.error
 import urllib.request
+import queue
 from collections.abc import Iterator
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from contextlib import closing
@@ -21,6 +22,7 @@ from fingerprint import analyze_global_outputs, generate_challenges, parse_numbe
 from bank_builder import build_bank, read_rows
 from challenge_suite import fingerprint_suite
 from completion_stream import completion_deltas
+from v6_portable import CANONICAL_SUITE_PROMPT_KEYS
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -53,6 +55,7 @@ def bank_summary(bank: dict) -> dict:
         "model_count": len(bank["models"]),
         "response_count": sum(model["response_count"] for model in bank["models"]),
         "number_count": sum(model["valid_number_count"] for model in bank["models"]),
+        "calibration": bank.get("calibration", {}),
         "models": [
             {
                 "id": model["id"],
@@ -102,6 +105,8 @@ def make_row(
         "strict_threshold": threshold,
         "strict_valid": len(numbers) >= threshold,
         "temperature": temperature,
+        "reasoning_effort": "unknown",
+        "prompt_key": CANONICAL_SUITE_PROMPT_KEYS.get(challenge_id, f"{condition}::{challenge_id}"),
         "config_id": "enrollment",
         "prompt": prompt,
         "base_prompt": base_prompt,
@@ -122,7 +127,7 @@ def append_rows(rows: list[dict], data_file: Path = DATA_FILE) -> None:
 def rebuild_bank(data_file: Path = DATA_FILE, bank_file: Path = BANK_FILE) -> dict:
     previous = json.loads(bank_file.read_text(encoding="utf-8")) if bank_file.exists() else None
     bank = build_bank(read_rows(data_file), previous["calibration"] if previous else None)
-    bank_file.write_text(json.dumps(bank, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bank_file.write_text(json.dumps(bank, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
     return bank
 
 
@@ -380,16 +385,29 @@ def iter_test_events(
     api_format: str = "openai",
     stream: bool = False,
     cancel: Event | None = None,
+    concurrency: int = 1,
 ) -> Iterator[dict]:
+    """逐个产出测试进度事件，最后产出 result。
+
+    concurrency > 1 时多个挑战同时请求，事件按到达顺序产出，delta 带 attempt 区分来源；
+    进行中的请求数加已有效回答数不超过目标数，避免多花请求。
+    """
     target_count = 3
     max_attempts = 6
+    worker_limit = max(1, min(int(concurrency), max_attempts))
     challenges = generate_challenges(max_attempts)
-    outputs = []
-    errors = []
-    for attempt, challenge in enumerate(challenges, 1):
-        if cancel is not None and cancel.is_set():
-            raise CancelledError("测试已停止")
-        yield {"type": "challenge", "attempt": attempt, "target": target_count, "max_attempts": max_attempts}
+    outputs: list[dict] = []
+    errors: list[str] = []
+    attempted = 0
+    # 工作线程把事件放入队列，由生成器所在线程统一产出；stop 在外部取消或调用方关闭生成器时通知工作线程。
+    messages: queue.Queue = queue.Queue()
+    stop = Event()
+
+    def cancelled() -> bool:
+        return cancel is not None and cancel.is_set()
+
+    def run_probe(attempt: int, challenge: dict) -> None:
+        output = None
         try:
             parts = []
             with closing(iter_completion(
@@ -400,43 +418,73 @@ def iter_test_events(
                 temperature,
                 api_format,
                 stream=stream,
-                cancel=cancel,
+                cancel=stop,
             )) as chunks:
                 for text in chunks:
                     parts.append(text)
                     if stream:
-                        yield {"type": "delta", "text": text}
+                        messages.put((None, {"type": "delta", "attempt": attempt, "text": text}))
             text = "".join(parts)
-            if cancel is not None and cancel.is_set():
-                raise CancelledError("测试已停止")
             minimum = max(80, math.ceil(challenge["expected_count"] * 0.55))
             parsed_count = len(parse_numbers(text))
             if parsed_count >= minimum:
-                outputs.append(
-                    {
-                        "text": text,
-                        "expected_count": challenge["expected_count"],
-                    }
-                )
+                output = {"text": text, "expected_count": challenge["expected_count"]}
+                error = None
             else:
-                errors.append(f"有效数字不足：{parsed_count}/{minimum}")
-            yield {"type": "challenge_result", "attempt": attempt, "accepted": parsed_count >= minimum,
-                   "parsed_numbers": parsed_count, "minimum_numbers": minimum}
+                error = f"有效数字不足：{parsed_count}/{minimum}"
+            event = {"type": "challenge_result", "attempt": attempt, "accepted": output is not None,
+                     "parsed_numbers": parsed_count, "minimum_numbers": minimum}
         except CancelledError:
-            raise
-        except Exception as error:
-            errors.append(str(error))
-            yield {"type": "challenge_error", "attempt": attempt, "error": str(error)}
-        if len(outputs) == target_count:
-            break
+            error, event = None, None
+        except Exception as error_value:
+            error = str(error_value)
+            event = {"type": "challenge_error", "attempt": attempt, "error": error}
+        messages.put(((output, error), event))
+
+    with ThreadPoolExecutor(max_workers=worker_limit, thread_name_prefix="modeltrace-test") as pool:
+        try:
+            next_index = 0
+            running = 0
+            while True:
+                if cancelled():
+                    raise CancelledError("测试已停止")
+                while next_index < max_attempts and running < worker_limit and len(outputs) + running < target_count:
+                    attempt = next_index + 1
+                    yield {"type": "challenge", "attempt": attempt, "target": target_count, "max_attempts": max_attempts}
+                    pool.submit(run_probe, attempt, challenges[next_index])
+                    next_index += 1
+                    running += 1
+                if running == 0:
+                    break
+                try:
+                    # 定时醒来检查外部取消，避免一直阻塞在慢请求上。
+                    done, event = messages.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if done is not None:
+                    running -= 1
+                    output, error = done
+                    if output is not None:
+                        outputs.append(output)
+                    elif error is not None:
+                        errors.append(error)
+                    if event is not None:
+                        attempted += 1
+                if event is not None:
+                    yield event
+        finally:
+            stop.set()
+    if cancelled():
+        raise CancelledError("测试已停止")
     if not outputs:
         raise ValueError("没有获得可分析输出。" + "；".join(errors))
     result = analyze_global_outputs(outputs, bank)
     result["api_test"] = {
         "requested": target_count,
-        "attempted": len(outputs) + len(errors),
+        "attempted": attempted,
         "max_attempts": max_attempts,
         "received": len(outputs),
+        "concurrency": worker_limit,
         "errors": errors,
     }
     yield {"type": "result", "result": result}
@@ -451,8 +499,10 @@ def test_automatic(
     api_format: str = "openai",
     stream: bool = False,
     cancel: Event | None = None,
+    concurrency: int = 3,
 ) -> dict:
-    for event in iter_test_events(base_url, api_key, api_model, temperature, bank, api_format, stream, cancel):
+    events = iter_test_events(base_url, api_key, api_model, temperature, bank, api_format, stream, cancel, concurrency)
+    for event in events:
         if event["type"] == "result":
             return event["result"]
     raise RuntimeError("测试未返回结果")

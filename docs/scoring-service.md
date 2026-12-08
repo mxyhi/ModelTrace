@@ -1,6 +1,6 @@
 # 精简归因服务
 
-`scoring_app:create_app()` 是独立 Flask 应用。镜像只包含 Flask、NumPy、Gunicorn、`fingerprint.py` 和统一指纹库；不导入完整 `app.py`，不启动网页、SQLite、监测线程、建库管理或插件，也不保存上游密钥。原完整应用保留。
+`scoring_app:create_app()` 是独立 Flask 应用。镜像只包含 Flask、NumPy、Gunicorn、`fingerprint.py`、`v6_portable.py` 和统一指纹库；不导入完整 `app.py`，不启动网页、SQLite、监测线程、建库管理或插件，也不保存上游密钥。原完整应用保留。
 
 所有请求使用 `Authorization: Bearer <MODELTRACE_INTERNAL_TOKEN>`，token 至少 32 字符。只通过内网访问；Compose 默认仅绑定本机 `127.0.0.1:8080`，跨容器访问时由部署者显式接入同一私有 Docker 网络。
 

@@ -4,7 +4,7 @@ LABEL org.opencontainers.image.revision=$VCS_REF
 WORKDIR /app
 COPY requirements-scoring.txt .
 RUN pip install --no-cache-dir -r requirements-scoring.txt
-COPY scoring_app.py fingerprint.py ./
+COPY scoring_app.py fingerprint.py v6_portable.py ./
 COPY data/unified_bank.json ./data/unified_bank.json
 USER 65532:65532
 EXPOSE 8080
